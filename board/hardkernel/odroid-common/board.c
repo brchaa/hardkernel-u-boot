@@ -15,7 +15,10 @@
 #include <asm/unaligned.h>	/* get_unaligned() */
 #include <asm/gpio.h>
 #include "../../../drivers/video/drm/rockchip_display.h"
+#include <dm.h>
 #include <environment.h>
+#include <misc.h>
+#include <u-boot/crc.h>
 
 #ifndef CONFIG_MTD_NOR_FLASH
 # define OFFSET_ADJUSTMENT	0
@@ -139,6 +142,48 @@ int load_from_cramfs(unsigned long addr, char *filename)
 	return !(size > 0);
 }
 
+#if defined(CONFIG_TARGET_ODROID_M1)
+/*
+ * The RK3568 OTP holds a die-unique CPU ID that U-Boot can read without the
+ * vendor storage area. Deriving eth0 from it keeps the address stable across
+ * boots when the board's own address (below) cannot be read, instead of leaving
+ * the kernel to invent a new random one for every boot. The locally
+ * administered bit marks the result as not a factory assignment.
+ */
+static int odroid_mac_from_cpuid(unsigned char *mac)
+{
+#if !defined(CONFIG_ROCKCHIP_OTP)
+	return -ENODEV;
+#else
+	struct udevice *dev;
+	unsigned char cpuid[16];
+	u32 lo, hi;
+	int ret;
+
+	ret = uclass_get_device_by_driver(UCLASS_MISC,
+					  DM_GET_DRIVER(rockchip_otp), &dev);
+	if (ret)
+		return ret;
+
+	ret = misc_read(dev, CFG_CPUID_OFFSET, cpuid, sizeof(cpuid));
+	if (ret)
+		return ret;
+
+	lo = crc32(0, cpuid, sizeof(cpuid));
+	hi = crc32(lo, cpuid, sizeof(cpuid));
+
+	mac[0] = 0x02;
+	mac[1] = lo >> 24;
+	mac[2] = lo >> 16;
+	mac[3] = lo >> 8;
+	mac[4] = hi >> 8;
+	mac[5] = hi;
+
+	return 0;
+#endif /* CONFIG_ROCKCHIP_OTP */
+}
+#endif
+
 int rk_board_late_init(void)
 {
 	char buf[1024] = "run distro_bootcmd";
@@ -164,38 +209,52 @@ int rk_board_late_init(void)
 			"setenv -f eth1addr", -1, 0);
 
 #if defined(CONFIG_TARGET_ODROID_M1)
-	const char *commands = "sf probe;"
-		"sf secure on;"
-		"sf read $loadaddr 0 0x100;"
-		"sf secure off";
+	char commands[96];
 
-	run_command_list(commands, -1, 0);
+	/*
+	 * Read into load_addr, which the slot parser below walks: the two are
+	 * only the same buffer when $loadaddr happens to match it, and a
+	 * mismatch leaves the parser looking at unrelated memory.
+	 */
+	memset((void *)load_addr, 0, 0x100);
+	snprintf(commands, sizeof(commands),
+		 "sf probe; sf secure on; sf read 0x%lx 0 0x100; sf secure off",
+		 (ulong)load_addr);
 
-	int n = 0;
+	if (!run_command_list(commands, -1, 0)) {
+		int n = 0;
 
-	for (; n < 32 * 4; n += 32) {
-		char *in = (char *)load_addr + n;
+		for (; n < 32 * 4; n += 32) {
+			char *in = (char *)load_addr + n;
 
-		snprintf(buf, sizeof(buf),
-				/* 99999999-9999-9999-9999-999999999999 */
-				"%c%c%c%c%c%c%c%c-%c%c%c%c-%c%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
-				in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
-				in[8], in[9], in[10], in[11],
-				in[12], in[13], in[14], in[15],
-				in[16], in[17], in[18], in[19],
-				in[20], in[21], in[22], in[23], in[24], in[25],
-				in[26], in[27], in[28], in[29], in[30], in[31]);
+			snprintf(buf, sizeof(buf),
+					/* 99999999-9999-9999-9999-999999999999 */
+					"%c%c%c%c%c%c%c%c-%c%c%c%c-%c%c%c%c-%c%c%c%c-%c%c%c%c%c%c%c%c%c%c%c%c",
+					in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
+					in[8], in[9], in[10], in[11],
+					in[12], in[13], in[14], in[15],
+					in[16], in[17], in[18], in[19],
+					in[20], in[21], in[22], in[23], in[24], in[25],
+					in[26], in[27], in[28], in[29], in[30], in[31]);
 
-		// MAC address
-		unsigned long node = cpu_to_be64(simple_strtoul(
-					(char *)buf + 24, NULL, 16)) >> 16;
-		if (is_valid_ethaddr((unsigned char *)&node)) {
-			eth_env_set_enetaddr_by_index("eth", 0, (unsigned char*)&node);
+			// MAC address
+			unsigned long node = cpu_to_be64(simple_strtoul(
+						(char *)buf + 24, NULL, 16)) >> 16;
+			if (is_valid_ethaddr((unsigned char *)&node)) {
+				eth_env_set_enetaddr_by_index("eth", 0, (unsigned char*)&node);
 
-			// Serial number
-			env_set("serial#", (char *)buf);
-			break;
+				// Serial number
+				env_set("serial#", (char *)buf);
+				break;
+			}
 		}
+	}
+
+	if (!env_get("ethaddr")) {
+		unsigned char mac[6];
+
+		if (!odroid_mac_from_cpuid(mac))
+			eth_env_set_enetaddr_by_index("eth", 0, mac);
 	}
 #endif
 
